@@ -303,8 +303,12 @@ class EnergyDatabase:
             )
         return out
 
-    def get_monthly_by_month(self) -> List[Dict[str, Any]]:
-        """Aggregate consumption by Month only (without dates, e.g. 'Nov 2026'), updating live from daily/weekly data."""
+    def get_monthly_by_month(
+        self,
+        tcl_yearly_months: List[Dict[str, Any]] | None = None,
+        tcl_yearly_work: List[Dict[str, Any]] | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Aggregate consumption by Month only (without dates, e.g. 'Nov 2026'), merging TCL yearly history + live daily data."""
         now = now_wib()
         year = now.year
         with self._connect() as conn:
@@ -354,6 +358,23 @@ class EnergyDatabase:
             cur_m_key = now.strftime("%Y-%m")
             if cur_m_key in monthly_buckets:
                 monthly_buckets[cur_m_key]["kwh"] += today_hourly_kwh
+
+        # Merge full-year monthly history from TCL Cloud so previous months (e.g. Nov 2026) are never lost on cold start
+        if tcl_yearly_months:
+            for item in tcl_yearly_months:
+                m_key = str(item.get("date") or "")[:7]
+                if m_key in monthly_buckets:
+                    y_kwh = float(item.get("consumption") or 0.0)
+                    y_ai = float(item.get("aiConsumption") or item.get("ai_consumption") or 0.0)
+                    monthly_buckets[m_key]["kwh"] = max(monthly_buckets[m_key]["kwh"], y_kwh)
+                    monthly_buckets[m_key]["ai_saved_kwh"] = max(monthly_buckets[m_key]["ai_saved_kwh"], y_ai)
+
+        if tcl_yearly_work:
+            for w_item in tcl_yearly_work:
+                m_key = str(w_item.get("date") or "")[:7]
+                if m_key in monthly_buckets:
+                    y_hrs = float(w_item.get("workTime") or w_item.get("work_time") or 0.0) / 60.0
+                    monthly_buckets[m_key]["work_hours"] = max(monthly_buckets[m_key]["work_hours"], y_hrs)
 
         out = []
         for m in range(1, 13):

@@ -460,7 +460,10 @@ def get_analytics(x_app_token: str | None = Header(default=None)):
 
     hourly_today = db.get_today_hourly_chart()
     weekly_days = db.get_daily_range(7)
-    monthly_months = db.get_monthly_by_month()
+    monthly_months = db.get_monthly_by_month(
+        tcl_yearly_months=cached_tcl_energy.get("yearly_monthly_details"),
+        tcl_yearly_work=cached_tcl_energy.get("yearly_work_details"),
+    )
 
     week_total_kwh = round(sum(d["kwh"] for d in weekly_days), 2)
     week_ai_saved_kwh = round(sum(d["ai_saved_kwh"] for d in weekly_days), 2)

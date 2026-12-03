@@ -257,13 +257,23 @@ class TCLHomeClient:
         }
 
     def get_tcl_energy_summary(self, device_id: str) -> Dict[str, Any]:
-        """Get TCL's built-in daily/monthly electricity (kWh), AI SaveIn savings, and daily work time (hours)."""
+        """Get TCL's built-in daily, previous-month (for 7-day cross-month), and full-year monthly kWh & work time."""
         self._ensure_auth()
         device_url = self.cloud_urls["device_url"]
-        now = datetime.datetime.now()
+        wib_tz = datetime.timezone(datetime.timedelta(hours=7))
+        now = datetime.datetime.now(wib_tz)
+        year_str = now.strftime("%Y")
         year_month = now.strftime("%Y/%m")
         today_iso = now.strftime("%Y-%m-%d")
         yest_iso = (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+        # Also fetch previous month if we are in the first 7 days of the month (so 7-day Weekly chart is complete)
+        months_to_fetch = [year_month]
+        if now.day <= 7:
+            prev_month_last_day = now.replace(day=1) - datetime.timedelta(days=1)
+            prev_ym = prev_month_last_day.strftime("%Y/%m")
+            if prev_ym not in months_to_fetch:
+                months_to_fetch.append(prev_ym)
 
         result: Dict[str, Any] = {
             "today_kwh": 0.0,
@@ -277,61 +287,102 @@ class TCLHomeClient:
             "month_work_hours": 0.0,
             "daily_details": [],
             "work_time_details": [],
+            "yearly_monthly_details": [],
+            "yearly_work_details": [],
         }
+
+        all_daily: List[Dict[str, Any]] = []
+        all_work: List[Dict[str, Any]] = []
+
+        for ym in months_to_fetch:
+            try:
+                e_resp = requests.get(
+                    f"{device_url}/v3/ac/{device_id}/power/consumption/info/{ym}",
+                    headers=self._signed_headers(),
+                    timeout=10,
+                )
+                if e_resp.status_code == 200:
+                    data = e_resp.json().get("data", {})
+                    if ym == year_month:
+                        curr_stat = data.get("currStatisticsRes") or data.get("curr_statistics_res") or {}
+                        result["month_total_kwh"] = round(
+                            float(curr_stat.get("totalElectricity") or curr_stat.get("total_electricity") or 0.0), 2
+                        )
+                        result["month_ai_saved_kwh"] = round(
+                            float(curr_stat.get("aiElectricity") or curr_stat.get("ai_electricity") or 0.0), 2
+                        )
+                    details = data.get("consumptionDetails") or data.get("consumption_details") or []
+                    all_daily.extend(details)
+                    for d in details:
+                        if d.get("date") == today_iso:
+                            result["today_kwh"] = round(float(d.get("consumption") or 0.0), 2)
+                        elif d.get("date") == yest_iso:
+                            result["yesterday_kwh"] = round(float(d.get("consumption") or 0.0), 2)
+            except Exception:
+                pass
+
+            try:
+                w_resp = requests.get(
+                    f"{device_url}/v3/ac/{device_id}/work-time/info/{ym}",
+                    headers=self._signed_headers(),
+                    timeout=10,
+                )
+                if w_resp.status_code == 200:
+                    w_data = w_resp.json().get("data", {})
+                    if ym == year_month:
+                        curr_w = w_data.get("currentTotalWorkTime") or w_data.get("current_total_work_time") or {}
+                        result["month_work_hours"] = round(
+                            float(curr_w.get("workTime") or curr_w.get("work_time") or 0.0) / 60.0, 1
+                        )
+                    w_details = w_data.get("workTimeDetails") or w_data.get("work_time_details") or []
+                    all_work.extend(w_details)
+                    for wd in w_details:
+                        if wd.get("date") == today_iso:
+                            result["today_work_hours"] = round(
+                                float(wd.get("workTime") or wd.get("work_time") or 0.0) / 60.0, 1
+                            )
+                            ai_mins = float(wd.get("aiWorkTime") or wd.get("ai_work_time") or 0.0)
+                            result["today_ai_work_hours"] = round(ai_mins / 60.0, 1)
+                            ai_m_int = int(round(ai_mins))
+                            result["today_ai_work_str"] = f"{ai_m_int // 60}j {ai_m_int % 60}m"
+                        elif wd.get("date") == yest_iso:
+                            result["yesterday_work_hours"] = round(
+                                float(wd.get("workTime") or wd.get("work_time") or 0.0) / 60.0, 1
+                            )
+            except Exception:
+                pass
+
+        # Fetch full-year monthly history (so previous months like November stay visible on Monthly chart)
         try:
-            e_resp = requests.get(
-                f"{device_url}/v3/ac/{device_id}/power/consumption/info/{year_month}",
+            ye_resp = requests.get(
+                f"{device_url}/v3/ac/{device_id}/power/consumption/info/{year_str}",
                 headers=self._signed_headers(),
                 timeout=10,
             )
-            if e_resp.status_code == 200:
-                data = e_resp.json().get("data", {})
-                curr_stat = data.get("currStatisticsRes") or data.get("curr_statistics_res") or {}
-                result["month_total_kwh"] = round(
-                    float(curr_stat.get("totalElectricity") or curr_stat.get("total_electricity") or 0.0), 2
+            if ye_resp.status_code == 200:
+                y_data = ye_resp.json().get("data", {})
+                result["yearly_monthly_details"] = (
+                    y_data.get("consumptionDetails") or y_data.get("consumption_details") or []
                 )
-                result["month_ai_saved_kwh"] = round(
-                    float(curr_stat.get("aiElectricity") or curr_stat.get("ai_electricity") or 0.0), 2
-                )
-                details = data.get("consumptionDetails") or data.get("consumption_details") or []
-                result["daily_details"] = details
-                for d in details:
-                    if d.get("date") == today_iso:
-                        result["today_kwh"] = round(float(d.get("consumption") or 0.0), 2)
-                    elif d.get("date") == yest_iso:
-                        result["yesterday_kwh"] = round(float(d.get("consumption") or 0.0), 2)
         except Exception:
             pass
 
         try:
-            w_resp = requests.get(
-                f"{device_url}/v3/ac/{device_id}/work-time/info/{year_month}",
+            yw_resp = requests.get(
+                f"{device_url}/v3/ac/{device_id}/work-time/info/{year_str}",
                 headers=self._signed_headers(),
                 timeout=10,
             )
-            if w_resp.status_code == 200:
-                w_data = w_resp.json().get("data", {})
-                curr_w = w_data.get("currentTotalWorkTime") or w_data.get("current_total_work_time") or {}
-                result["month_work_hours"] = round(
-                    float(curr_w.get("workTime") or curr_w.get("work_time") or 0.0) / 60.0, 1
+            if yw_resp.status_code == 200:
+                yw_data = yw_resp.json().get("data", {})
+                result["yearly_work_details"] = (
+                    yw_data.get("workTimeDetails") or yw_data.get("work_time_details") or []
                 )
-                w_details = w_data.get("workTimeDetails") or w_data.get("work_time_details") or []
-                result["work_time_details"] = w_details
-                for wd in w_details:
-                    if wd.get("date") == today_iso:
-                        result["today_work_hours"] = round(
-                            float(wd.get("workTime") or wd.get("work_time") or 0.0) / 60.0, 1
-                        )
-                        ai_mins = float(wd.get("aiWorkTime") or wd.get("ai_work_time") or 0.0)
-                        result["today_ai_work_hours"] = round(ai_mins / 60.0, 1)
-                        ai_m_int = int(round(ai_mins))
-                        result["today_ai_work_str"] = f"{ai_m_int // 60}j {ai_m_int % 60}m"
-                    elif wd.get("date") == yest_iso:
-                        result["yesterday_work_hours"] = round(
-                            float(wd.get("workTime") or wd.get("work_time") or 0.0) / 60.0, 1
-                        )
         except Exception:
             pass
+
+        result["daily_details"] = all_daily
+        result["work_time_details"] = all_work
         return result
 
     def set_ac_state(self, device_id: str, desired_changes: Dict[str, Any]) -> Dict[str, Any]:
