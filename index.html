@@ -312,10 +312,14 @@
             </svg>
           </div>
           <div>
-            <div class="flex items-center gap-1.5">
-              <span class="text-[11px] uppercase tracking-wider text-sky-600 font-semibold">Cuaca Hari Ini</span>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="text-[11px] uppercase tracking-wider text-sky-600 font-semibold">Cuaca</span>
               <span class="text-[10px] text-slate-400">&bull;</span>
-              <span id="weatherCity" class="text-[11px] font-medium text-slate-600">Memuat lokasi...</span>
+              <span id="weatherCity" class="text-[11px] font-medium text-slate-700">Mendeteksi lokasi...</span>
+              <button id="weatherGpsBtn" onclick="requestLocationAndWeather(true)" title="Perbarui lokasi GPS saat ini" class="pressable inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-sky-50/90 hover:bg-sky-100 border border-sky-200/80 text-[10px] font-semibold text-sky-600">
+                <svg class="w-2.5 h-2.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path><circle cx="12" cy="10" r="3"></circle></svg>
+                <span id="weatherGpsLabel">GPS</span>
+              </button>
             </div>
             <div class="flex items-baseline gap-2 mt-0.5">
               <span id="weatherTemp" class="text-2xl font-extrabold text-slate-800 num">--&deg;C</span>
@@ -908,7 +912,7 @@
         document.getElementById('loginPasswordInput').value = '';
         hideLoginOverlay();
         loadConfigIntoForm();
-        refreshWeather();
+        requestLocationAndWeather(false);
         refreshAll();
       } catch (err) {
         errEl.classList.remove('hidden');
@@ -966,12 +970,15 @@
     }
 
     let activeWeatherBgMode = '';
+    let userGeo = null; // { lat, lon } from browser geolocation permission
 
-    function applyWeatherBackground(icon) {
+    function applyWeatherBackground(icon, isDayFlag) {
       const bg = document.getElementById('weatherBg');
       if (!bg) return;
       const wibHour = new Date(Date.now() + 7 * 3600 * 1000).getUTCHours();
-      const isNight = (wibHour >= 18 || wibHour < 6);
+      const isNight = (isDayFlag !== undefined && isDayFlag !== null)
+        ? Number(isDayFlag) === 0
+        : (wibHour >= 18 || wibHour < 6);
       const modeKey = `${icon || 'cloud-sun'}_${isNight ? 'night' : 'day'}`;
       if (activeWeatherBgMode === modeKey) return;
       activeWeatherBgMode = modeKey;
@@ -1029,14 +1036,49 @@
       bg.innerHTML = html;
     }
 
-    async function refreshWeather() {
+    function requestLocationAndWeather(forceRefresh = false) {
+      if (!appToken) return;
+      const gpsLabel = document.getElementById('weatherGpsLabel');
+      if ('geolocation' in navigator) {
+        if (gpsLabel) gpsLabel.innerText = 'Mencari...';
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            userGeo = {
+              lat: pos.coords.latitude,
+              lon: pos.coords.longitude
+            };
+            if (gpsLabel) gpsLabel.innerText = 'GPS Aktif';
+            refreshWeather(forceRefresh);
+          },
+          () => {
+            if (gpsLabel) gpsLabel.innerText = 'Lokasi Default';
+            refreshWeather(forceRefresh);
+          },
+          { enableHighAccuracy: false, timeout: 7000, maximumAge: 180000 }
+        );
+      } else {
+        if (gpsLabel) gpsLabel.innerText = 'Default';
+        refreshWeather(forceRefresh);
+      }
+    }
+
+    async function refreshWeather(forceRefresh = false) {
       if (!appToken) return;
       try {
-        const res = await fetch('/api/weather', { headers: authHeaders() });
+        const params = new URLSearchParams();
+        if (userGeo) {
+          params.set('lat', userGeo.lat.toFixed(4));
+          params.set('lon', userGeo.lon.toFixed(4));
+        }
+        if (forceRefresh) params.set('force', 'true');
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const res = await fetch('/api/weather' + qs, { headers: authHeaders() });
         if (!res.ok) return;
         const w = await res.json();
-        applyWeatherBackground(w.icon || 'cloud-sun');
+        applyWeatherBackground(w.icon || 'cloud-sun', w.is_day);
         document.getElementById('weatherCity').innerText = w.city || 'Sekitarnya';
+        const gpsLabel = document.getElementById('weatherGpsLabel');
+        if (gpsLabel) gpsLabel.innerText = w.using_gps ? 'GPS Live' : 'Lokasi Default';
         document.getElementById('weatherTemp').innerText = w.temp !== undefined && w.temp !== null ? `${Math.round(w.temp)}°C` : '--°C';
         document.getElementById('weatherDesc').innerText = w.desc || '--';
         document.getElementById('weatherFeels').innerText = w.feels_like !== undefined && w.feels_like !== null ? `${Math.round(w.feels_like)}°C` : '--°C';
@@ -1152,8 +1194,8 @@
         if (appToken) refreshAnalytics();
       }, 30000);
       setInterval(() => {
-        if (appToken) refreshWeather();
-      }, 900000);
+        if (appToken) requestLocationAndWeather(false);
+      }, 300000);
     }
 
     function switchChartPeriod(period) {

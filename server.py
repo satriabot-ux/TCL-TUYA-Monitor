@@ -213,25 +213,63 @@ def change_password(body: ChangePasswordModel, x_app_token: str | None = Header(
     }
 
 
+def _reverse_geocode(lat: float, lon: float, fallback: str) -> str:
+    try:
+        geo = requests.get(
+            f"https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat}&longitude={lon}&localityLanguage=id",
+            timeout=4,
+        )
+        if geo.status_code == 200:
+            gd = geo.json()
+            locality = (gd.get("locality") or "").strip()
+            city = (gd.get("city") or gd.get("principalSubdivision") or "").strip()
+            if locality and city and locality.lower() != city.lower():
+                return f"{locality}, {city}"
+            if locality:
+                return locality
+            if city:
+                return city
+    except Exception:
+        pass
+    return fallback
+
+
 @app.get("/api/weather")
-def get_today_weather(x_app_token: str | None = Header(default=None)):
+def get_today_weather(
+    lat: float | None = None,
+    lon: float | None = None,
+    force: bool = False,
+    x_app_token: str | None = Header(default=None),
+):
     global cached_weather, last_weather_ts
     verify_auth(x_app_token)
     cfg = load_config()
-    lat = float(cfg.get("weather_lat", -6.25))
-    lon = float(cfg.get("weather_lon", 107.12))
-    city = str(cfg.get("weather_city") or "Bekasi / Sekitarnya")
+    using_gps = lat is not None and lon is not None
+    use_lat = float(lat) if using_gps else float(cfg.get("weather_lat", -6.25))
+    use_lon = float(lon) if using_gps else float(cfg.get("weather_lon", 107.12))
+    cache_key = f"{round(use_lat, 2)},{round(use_lon, 2)}"
     now_ts = time.time()
 
-    if cached_weather and (now_ts - last_weather_ts) < 900 and cached_weather.get("city") == city:
+    if (
+        not force
+        and cached_weather
+        and (now_ts - last_weather_ts) < 300
+        and cached_weather.get("cache_key") == cache_key
+    ):
         return cached_weather
+
+    city = (
+        _reverse_geocode(use_lat, use_lon, f"{use_lat:.2f}, {use_lon:.2f}")
+        if using_gps
+        else str(cfg.get("weather_city") or "Bekasi / Sekitarnya")
+    )
 
     try:
         url = (
-            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+            f"https://api.open-meteo.com/v1/forecast?latitude={use_lat}&longitude={use_lon}"
+            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
             "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-            "&timezone=Asia%2FJakarta&forecast_days=1"
+            "&timezone=auto&forecast_days=1"
         )
         r = requests.get(url, timeout=8)
         r.raise_for_status()
@@ -241,11 +279,16 @@ def get_today_weather(x_app_token: str | None = Header(default=None)):
         wcode = int(cur.get("weather_code", 1))
         winfo = _wmo_weather_info(wcode)
         cached_weather = {
+            "cache_key": cache_key,
+            "using_gps": using_gps,
+            "lat": round(use_lat, 4),
+            "lon": round(use_lon, 4),
             "city": city,
             "temp": cur.get("temperature_2m"),
             "feels_like": cur.get("apparent_temperature"),
             "humidity": cur.get("relative_humidity_2m"),
             "wind_kmh": cur.get("wind_speed_10m"),
+            "is_day": cur.get("is_day", 1),
             "desc": winfo["desc"],
             "icon": winfo["icon"],
             "temp_min": (daily.get("temperature_2m_min") or [None])[0],
@@ -258,7 +301,7 @@ def get_today_weather(x_app_token: str | None = Header(default=None)):
     except Exception as e:
         if cached_weather:
             return cached_weather
-        return {"city": city, "desc": "Tidak tersedia", "icon": "cloud", "error": str(e)}
+        return {"city": city, "using_gps": using_gps, "desc": "Tidak tersedia", "icon": "cloud", "error": str(e)}
 
 
 @app.get("/")
